@@ -1,161 +1,194 @@
-name: Build LiveExec32
+name: Empacotar IPA 32-bit Standalone Pro (LiveExec32 + AutoJIT)
 
 on:
-  push:
-    branches: [main, dev]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Let an in-flight release finish replacing the nightly assets atomically.
-  cancel-in-progress: false
+    inputs:
+      app_ipa_url:
+        description: 'Link direto para o seu IPA 32-bit descriptografado'
+        required: true
+        type: string
+      liveexec32_ipa_url:
+        description: 'Link direto para o LiveExec32.ipa'
+        required: true
+        type: string
+      stikjit_url:
+        description: 'Link direto para o StikJIT.xcframework.zip'
+        required: false
+        default: 'https://github.com'
+        type: string
+      auto_jit_url_scheme:
+        description: 'Injetar dylib que abre o StikDebug automaticamente ao iniciar?'
+        required: false
+        default: true
+        type: boolean
+      enable_file_sharing:
+        description: 'Liberar pasta Documents no app Arquivos (iTunes File Sharing)?'
+        required: false
+        default: true
+        type: boolean
+      custom_bundle_id:
+        description: 'Opcional: Novo Bundle ID (deixe vazio para manter o original)'
+        required: false
+        default: ''
+        type: string
+      output_name:
+        description: 'Nome do arquivo IPA final (sem .ipa)'
+        required: false
+        default: 'App32_Standalone_Pro'
+        type: string
 
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    outputs:
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      release-subject: ${{ steps.metadata.outputs.subject }}
+  build-ipa:
+    runs-on: macos-latest
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v7
-      with:
-        submodules: recursive
-        persist-credentials: false
+      - name: 1. Clonar LiveExec32 e preparar insert_dylib
+        run: |
+          git clone --depth 1 --branch dev https://github.com
+          cd LiveExec32
+          git submodule update --init --recursive --depth 1
+          cd ..
 
-    - name: Restore extracted guest ramdisk
-      id: ramdisk-cache
-      uses: actions/cache/restore@v6
-      with:
-        path: tmp/ipsw/ramdisk.dmg
-        key: lc32-ramdisk-v1-3564d16366b053503107288be6cb335b2283cf14838ab64a88017c17a2a6a1bc
+          git clone --depth 1 https://github.com
+          clang -O3 insert_dylib/insert_dylib/main.c -o /usr/local/bin/insert_dylib
+          chmod +x /usr/local/bin/insert_dylib
 
-    - name: Install build dependencies
-      shell: bash
-      run: |
-        set -euo pipefail
+      - name: 2. Baixar IPA alvo, LiveExec32.ipa e StikJIT
+        run: |
+          mkdir -p work
+          curl -fL "${{ github.event.inputs.app_ipa_url }}" -o work/target_32bit.ipa
+          curl -fL "${{ github.event.inputs.liveexec32_ipa_url }}" -o work/LiveExec32.ipa
 
-        brew install make boost ldid
+          if [ -n "${{ github.event.inputs.stikjit_url }}" ]; then
+            curl -fL "${{ github.event.inputs.stikjit_url }}" -o work/StikJIT.xcframework.zip
+          fi
 
-        theos="$RUNNER_TEMP/theos"
-        theos_commit=5280bd038207e14f8bd76f5417aa2fe641c03228
-        git init "$theos"
-        git -C "$theos" remote add origin https://github.com/theos/theos.git
-        git -C "$theos" fetch --depth 1 origin "$theos_commit"
-        git -C "$theos" checkout --detach FETCH_HEAD
-        git -C "$theos" submodule update --init --recursive --depth 1
+      - name: 3. Empacotar Runtime Standalone do LiveExec32
+        run: |
+          cd LiveExec32
+          bash Scripts/inject-standalone.sh \
+            --output "../work/raw_standalone.ipa" \
+            "../work/target_32bit.ipa" \
+            "../work/LiveExec32.ipa"
 
-        sdk_archive="$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
-        curl --fail --location --retry 3 --output "$sdk_archive" \
-          https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
-        echo "5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb  $sdk_archive" \
-          | shasum -a 256 -c -
-        mkdir -p "$theos/sdks"
-        tar -xJf "$sdk_archive" -C "$theos/sdks"
-        test -f "$theos/sdks/iPhoneOS16.5.sdk/SDKSettings.plist"
-        echo "THEOS=$theos" >> "$GITHUB_ENV"
+      - name: 4. Compilar AutoJIT.dylib (StikDebug URL Trigger + universal.js)
+        if: ${{ github.event.inputs.auto_jit_url_scheme }}
+        run: |
+          cat << 'EOF' > work/AutoJIT.m
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #include <unistd.h>
 
-        pzb_archive="$RUNNER_TEMP/pzb.zip"
-        pzb_root="$RUNNER_TEMP/pzb"
-        tools_dir="$RUNNER_TEMP/lc32-tools"
-        curl --fail --location --retry 3 --output "$pzb_archive" \
-          https://github.com/tihmstar/partialZipBrowser/releases/download/44/buildroot_macos-latest.zip
-        echo "f72452e5c9c1248b8c4b4967a357b03addbe98d61ba8bad286ef0146dfdccdd2  $pzb_archive" \
-          | shasum -a 256 -c -
-        mkdir -p "$pzb_root" "$tools_dir"
-        unzip -q "$pzb_archive" -d "$pzb_root"
-        install -m 0755 \
-          "$pzb_root/buildroot_macos-latest/usr/local/bin/pzb" \
-          "$tools_dir/pzb"
-        echo "$tools_dir" >> "$GITHUB_PATH"
+          __attribute__((constructor))
+          static void TriggerStikDebugJIT(void) {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                  NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+                  if (!bundleID) return;
 
-    - name: Generate guest shims
-      run: gmake -C GuestMakefile generate-shims
+                  NSString *pid = [NSString stringWithFormat:@"%d", getpid()];
+                  NSURLComponents *components = [[NSURLComponents alloc] init];
+                  components.scheme = @"stikdebug";
+                  components.host = @"enable-jit";
+                  components.queryItems = @[
+                      [NSURLQueryItem queryItemWithName:@"bundle-id" value:bundleID],
+                      [NSURLQueryItem queryItemWithName:@"pid" value:pid],
+                      [NSURLQueryItem queryItemWithName:@"script-name" value:@"universal.js"]
+                  ];
 
-    - name: Build guest frameworks
-      run: gmake -C GuestMakefile
+                  NSURL *url = components.URL;
+                  UIApplication *app = [UIApplication sharedApplication];
+                  if (url && [app canOpenURL:url]) {
+                      [app openURL:url options:@{} completionHandler:nil];
+                  }
+              });
+          }
+          EOF
 
-    - name: Assemble guest root filesystem
-      run: bash GuestMakefile/pack-ramdisk.sh
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -framework Foundation -framework UIKit \
+            -install_name "@executable_path/Frameworks/AutoJIT.dylib" \
+            work/AutoJIT.m -o work/AutoJIT.dylib
 
-    # Validate the aggregate and rootless path rewriting, and retain the
-    # resulting package for the nightly release.
-    - name: Build rootless jailbreak package
-      run: >-
-        gmake package PACKAGE_FORMAT=deb
-        THEOS_PACKAGE_SCHEME=rootless
+      - name: 5. Injetar Dylib, StikJIT.framework e melhorias no Info.plist
+        run: |
+          mkdir -p work/extracted work/stikjit_tmp
+          unzip -q work/raw_standalone.ipa -d work/extracted
+          APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          PLIST="$APP_DIR/Info.plist"
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
+          EXEC_PATH="$APP_DIR/$EXEC_NAME"
 
-    - name: Save extracted guest ramdisk
-      if: steps.ramdisk-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: tmp/ipsw/ramdisk.dmg
-        key: ${{ steps.ramdisk-cache.outputs.cache-primary-key }}
+          mkdir -p "$APP_DIR/Frameworks"
 
-    - name: Build IPA
-      run: gmake package
+          # Embutir StikJIT.framework (ios-arm64)
+          if [ -f work/StikJIT.xcframework.zip ]; then
+            unzip -q work/StikJIT.xcframework.zip -d work/stikjit_tmp
+            FRAMEWORK_SRC=$(find work/stikjit_tmp -path "*ios-arm64/StikJIT.framework" | head -n 1)
+            if [ -n "$FRAMEWORK_SRC" ]; then
+              cp -R "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/"
+              echo "StikJIT.framework embutido."
+            fi
+          fi
 
-    - name: Read build metadata
-      id: metadata
-      shell: bash
-      run: |
-        printf 'subject=%s\n' "$(git log -1 --pretty=%s)" >> "$GITHUB_OUTPUT"
+          # Injetar AutoJIT.dylib no executável ARM64 principal
+          if [ -f work/AutoJIT.dylib ]; then
+            cp work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
+            insert_dylib --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
+            echo "AutoJIT.dylib injetada em $EXEC_NAME."
+          fi
 
-    - name: Generate nightly app source
-      env:
-        COMMIT_SUBJECT: ${{ steps.metadata.outputs.subject }}
-        NIGHTLY_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-      run: >-
-        python3 Scripts/generate-nightly-source.py packages/*.ipa
-        --output packages/source.json
+          # Liberar esquema stikdebug no Info.plist
+          /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string stikdebug" "$PLIST"
 
-    - name: Upload packages
-      id: artifact
-      uses: actions/upload-artifact@v7
-      with:
-        path: |
-          packages/*.ipa
-          packages/*.deb
-          packages/source.json
-        if-no-files-found: error
+          # Liberar pasta Documents no app Arquivos do iPhone
+          if [ "${{ github.event.inputs.enable_file_sharing }}" = "true" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
+          fi
 
-  release:
-    name: Nightly Release
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
-    needs: build
-    runs-on: ubuntu-latest
-    concurrency:
-      group: nightly-release
-      cancel-in-progress: false
-    permissions:
-      contents: write
+          # Forçar tela cheia e permitir rede HTTP antiga (ATS) para jogos clássicos
+          /usr/libexec/PlistBuddy -c "Delete :UIRequiresFullScreen" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIRequiresFullScreen bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
 
-    steps:
-    - name: Download packages
-      uses: actions/download-artifact@v8
-      with:
-        artifact-ids: ${{ needs.build.outputs.artifact-id }}
-        path: packages
+          # Bundle ID customizado (se preenchido)
+          if [ -n "${{ github.event.inputs.custom_bundle_id }}" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${{ github.event.inputs.custom_bundle_id }}" "$PLIST"
+          fi
 
-    - name: Nightly Release
-      uses: andelf/nightly-release@5834076edc55cc05975561c9722043f072ac5c26
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-      with:
-        body: |
-          **Commit:** [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
-          **Message:** ${{ needs.build.outputs.release-subject }}
+          # Limpar assinaturas antigas e arquivos ocultos do macOS
+          find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
+          find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
+          find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
-          This is a nightly release [created automatically with GitHub Actions workflow](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}).
-        files: |
-          packages/*.ipa
-          packages/*.deb
-          packages/source.json
+          # Reempacotar IPA limpo
+          cd work/extracted
+          zip -qry "../${{ github.event.inputs.output_name }}.ipa" Payload
+
+      - name: 6. Resumo do build e upload do Artifact
+        run: |
+          APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          PLIST="$APP_DIR/Info.plist"
+          FINAL_BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")
+          FINAL_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
+          FINAL_SIZE=$(du -h "work/${{ github.event.inputs.output_name }}.ipa" | cut -f1)
+
+          echo "### Resumo do IPA Gerado" >> $GITHUB_STEP_SUMMARY
+          echo "- **Arquivo:** \`${{ github.event.inputs.output_name }}.ipa\` ($FINAL_SIZE)" >> $GITHUB_STEP_SUMMARY
+          echo "- **Bundle ID:** \`$FINAL_BID\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Executável:** \`$FINAL_EXEC\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **AutoJIT Dylib:** \`${{ github.event.inputs.auto_jit_url_scheme }}\`" >> $GITHUB_STEP_SUMMARY
+
+      - name: Publicar IPA Final
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.inputs.output_name }}
+          path: work/${{ github.event.inputs.output_name }}.ipa
+          retention-days: 7
