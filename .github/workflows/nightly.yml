@@ -1,4 +1,4 @@
-name: Empacotar IPA 32-bit Standalone Pro (LiveExec32 + AutoJIT)
+name: Empacotar IPA 32-bit Standalone Pro (LiveExec32 + StikDebug Manual)
 
 on:
   workflow_dispatch:
@@ -11,11 +11,6 @@ on:
         description: "Link do IPA 32-bit (link direto ou pagina tipo MediaFire/Drive/GitHub)"
         required: true
         type: string
-      auto_jit_url_scheme:
-        description: "Injetar dylib que abre o StikDebug automaticamente ao iniciar?"
-        required: false
-        default: true
-        type: boolean
       enable_file_sharing:
         description: "Liberar pasta Documents no app Arquivos (iTunes File Sharing)?"
         required: false
@@ -41,13 +36,12 @@ jobs:
       APP_IPA_URL: ${{ inputs.app_ipa_url }}
       LIVEEXEC32_IPA_URL: https://github.com/LiveContainer/LiveExec32/releases/download/nightly/com.kdt.liveexec32_0.0.1.ipa
       STIKJIT_URL: https://github.com/StikDebug/StikJIT/releases/download/2.0.1/StikJIT.xcframework.zip
-      AUTO_JIT: ${{ inputs.auto_jit_url_scheme }}
       ENABLE_FILE_SHARING: ${{ inputs.enable_file_sharing }}
       CUSTOM_BUNDLE_ID: ${{ inputs.custom_bundle_id }}
       OUTPUT_NAME: ${{ inputs.output_name }}
 
     steps:
-      - name: 1. Clonar LiveExec32 e preparar insert_dylib
+      - name: 1. Clonar LiveExec32
         run: |
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
@@ -62,12 +56,6 @@ jobs:
           fi
 
           git -C LiveExec32 submodule update --init --recursive --depth 1
-
-          git clone --depth 1 https://github.com/tyilo/insert_dylib.git
-          mkdir -p "$RUNNER_TEMP/bin"
-          clang -O3 insert_dylib/insert_dylib/main.c -o "$RUNNER_TEMP/bin/insert_dylib"
-          chmod +x "$RUNNER_TEMP/bin/insert_dylib"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: 2. Resolver, baixar e limpar symlinks dos IPAs
         run: |
@@ -149,7 +137,7 @@ jobs:
             local resolved_url
 
             resolved_url=$(python3 work/resolve_url.py "$raw_url")
-            echo "A transferir $label..."
+            echo "Baixando $label..."
             curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$resolved_url" -o "$out"
 
             if ! unzip -tqq "$out" >/dev/null 2>&1; then
@@ -169,7 +157,7 @@ jobs:
             if curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
               echo "StikJIT.xcframework.zip validado."
             else
-              echo "AVISO: StikJIT invalido; a ignorar."
+              echo "AVISO: StikJIT invalido; ignorando."
               rm -f work/StikJIT.xcframework.zip
             fi
           fi
@@ -183,52 +171,7 @@ jobs:
             "../work/target_32bit_clean.ipa" \
             "../work/LiveExec32_clean.ipa"
 
-      - name: 4. Compilar AutoJIT.dylib
-        run: |
-          set -euo pipefail
-          if [ "$AUTO_JIT" != "true" ]; then
-            echo "AUTO_JIT desativado."
-            exit 0
-          fi
-
-          cat <<'EOF' > work/AutoJIT.m
-          #import <Foundation/Foundation.h>
-          #import <UIKit/UIKit.h>
-          #include <unistd.h>
-
-          __attribute__((constructor))
-          static void TriggerStikDebugJIT(void) {
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                  NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-                  if (!bundleID) return;
-
-                  NSString *pid = [NSString stringWithFormat:@"%d", getpid()];
-                  NSURLComponents *components = [[NSURLComponents alloc] init];
-                  components.scheme = @"stikdebug";
-                  components.host = @"enable-jit";
-                  components.queryItems = @[
-                      [NSURLQueryItem queryItemWithName:@"bundle-id" value:bundleID],
-                      [NSURLQueryItem queryItemWithName:@"pid" value:pid],
-                      [NSURLQueryItem queryItemWithName:@"script-name" value:@"universal.js"]
-                  ];
-
-                  NSURL *url = components.URL;
-                  UIApplication *app = [UIApplication sharedApplication];
-                  if (!url || !app) return;
-
-                  [app openURL:url options:@{UIApplicationOpenURLOptionUniversalLinksOnly: @NO} completionHandler:nil];
-              });
-          }
-          EOF
-
-          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
-            -miphoneos-version-min=15.0 \
-            -fobjc-arc \
-            -framework Foundation -framework UIKit \
-            -install_name "@rpath/AutoJIT.dylib" \
-            work/AutoJIT.m -o work/AutoJIT.dylib
-
-      - name: 5. Injetar Dylib, StikJIT.framework e empacotar IPA
+      - name: 4. Ajustar Info.plist, embutir StikJIT.framework e empacotar IPA
         run: |
           set -euo pipefail
           rm -rf work/extracted work/stikjit_tmp
@@ -242,12 +185,9 @@ jobs:
           fi
 
           PLIST="$APP_DIR/Info.plist"
-          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
-          EXEC_PATH="$APP_DIR/$EXEC_NAME"
-
           mkdir -p "$APP_DIR/Frameworks"
 
-          codesign --remove-signature --deep "$APP_DIR" 2>/dev/null || true
+          # Limpar assinaturas antigas de pacotes/frameworks para evitar conflito na assinatura
           find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
           find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
 
@@ -257,26 +197,11 @@ jobs:
             if [ -n "$FRAMEWORK_SRC" ]; then
               rm -rf "$APP_DIR/Frameworks/StikJIT.framework"
               ditto "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/StikJIT.framework"
-              codesign --remove-signature --deep "$APP_DIR/Frameworks/StikJIT.framework" 2>/dev/null || true
+              find "$APP_DIR/Frameworks/StikJIT.framework" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
             fi
           fi
 
-          if [ -f work/AutoJIT.dylib ]; then
-            rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
-            ditto work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
-            chmod 0755 "$APP_DIR/Frameworks/AutoJIT.dylib"
-            if file "$EXEC_PATH" | grep -q "arm64"; then
-              "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@rpath/AutoJIT.dylib" "$EXEC_PATH"
-              chmod 0755 "$EXEC_PATH"
-              otool -L "$EXEC_PATH" | grep -q "AutoJIT.dylib"
-            else
-              echo "AVISO: Executavel principal nao e arm64; a ignorar insert_dylib."
-              rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
-            fi
-          fi
-
-          install_name_tool -add_rpath "@executable_path/Frameworks" "$EXEC_PATH" 2>/dev/null || true
-
+          # Schemes úteis para abrir/retornar entre apps e JIT manual
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
           for scheme in stikdebug livecontainer altstore sidestore; do
             if ! /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$PLIST" | grep -q "$scheme"; then
@@ -362,7 +287,7 @@ jobs:
 
           unzip -l "work/${OUTPUT_NAME}.ipa" | grep -E "Payload/[^/]+\.app/Info\.plist$" >/dev/null
 
-      - name: 6. Resumo do build
+      - name: 5. Resumo do build
         run: |
           set -euo pipefail
           APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
@@ -376,7 +301,7 @@ jobs:
             echo "- **Arquivo:** ${OUTPUT_NAME}.ipa (${FINAL_SIZE})"
             echo "- **Bundle ID:** ${FINAL_BID}"
             echo "- **Executavel:** ${FINAL_EXEC}"
-            echo "- **AutoJIT Dylib:** ${AUTO_JIT}"
+            echo "- **JIT Mode:** Manual via StikDebug"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publicar IPA Final
