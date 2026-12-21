@@ -198,7 +198,7 @@ jobs:
 
           __attribute__((constructor))
           static void TriggerStikDebugJIT(void) {
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                   NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
                   if (!bundleID) return;
 
@@ -214,9 +214,9 @@ jobs:
 
                   NSURL *url = components.URL;
                   UIApplication *app = [UIApplication sharedApplication];
-                  if (url && [app canOpenURL:url]) {
-                      [app openURL:url options:@{} completionHandler:nil];
-                  }
+                  if (!url || !app) return;
+
+                  [app openURL:url options:@{UIApplicationOpenURLOptionUniversalLinksOnly: @NO} completionHandler:nil];
               });
           }
           EOF
@@ -228,13 +228,19 @@ jobs:
             -install_name "@executable_path/Frameworks/AutoJIT.dylib" \
             work/AutoJIT.m -o work/AutoJIT.dylib
 
-      - name: 5. Injetar Dylib, StikJIT.framework e melhorias no Info.plist
+      - name: 5. Injetar Dylib, StikJIT.framework, ajustes de compatibilidade e empacotar IPA
         run: |
           set -euo pipefail
           rm -rf work/extracted work/stikjit_tmp
           mkdir -p work/extracted work/stikjit_tmp
           ditto -x -k work/raw_standalone.ipa work/extracted
+
           APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_DIR" ]; then
+            echo "ERRO: Nenhum .app encontrado em Payload/."
+            exit 1
+          fi
+
           PLIST="$APP_DIR/Info.plist"
           EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
           EXEC_PATH="$APP_DIR/$EXEC_NAME"
@@ -256,11 +262,15 @@ jobs:
             "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
           fi
 
+          # URL schemes úteis para retorno/JIT/integrações
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
-          if ! /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$PLIST" | grep -q "stikdebug"; then
-            /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes: string stikdebug" "$PLIST"
-          fi
+          for scheme in stikdebug livecontainer altstore sidestore; do
+            if ! /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$PLIST" | grep -q "$scheme"; then
+              /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes: string $scheme" "$PLIST"
+            fi
+          done
 
+          # Compartilhamento de arquivos local
           if [ "$ENABLE_FILE_SHARING" = "true" ]; then
             /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
             /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
@@ -268,22 +278,52 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
           fi
 
+          # Ajustes de compatibilidade para apps/jogos antigos
           /usr/libexec/PlistBuddy -c "Delete :UIRequiresFullScreen" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :UIRequiresFullScreen bool true" "$PLIST"
           /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoadsInWebContent bool true" "$PLIST" 2>/dev/null || true
+
+          # Áudio/execução em segundo plano (ajuda em apps que pausam/cortam ao alternar para JIT)
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
+          for mode in audio fetch processing; do
+            if ! /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$PLIST" | grep -q "$mode"; then
+              /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes: string $mode" "$PLIST"
+            fi
+          done
+
+          # Compatibilidade de câmera/microfone/fotos/rede local se o app solicitar
+          for key_msg in \
+            "NSCameraUsageDescription:Acesso a camera para recursos do aplicativo." \
+            "NSMicrophoneUsageDescription:Acesso ao microfone para audio e comunicacao." \
+            "NSPhotoLibraryUsageDescription:Acesso a midia para salvar ou carregar arquivos." \
+            "NSLocalNetworkUsageDescription:Acesso a rede local para conexao e depuracao."
+          do
+            k="${key_msg%%:*}"
+            v="${key_msg#*:}"
+            /usr/libexec/PlistBuddy -c "Delete :$k" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :$k string $v" "$PLIST"
+          done
 
           if [ -n "$CUSTOM_BUNDLE_ID" ]; then
             /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $CUSTOM_BUNDLE_ID" "$PLIST"
           fi
 
+          # Limpeza rigorosa de metadados do macOS e assinaturas antigas
           find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
           find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
+          rm -rf work/extracted/__MACOSX
+          find work/extracted -name "._*" -delete 2>/dev/null || true
           find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
+          # Reempacotar em ZIP padrão de IPA (evita erro no ESign/SideStore)
           rm -f "work/${OUTPUT_NAME}.ipa"
-          (cd work/extracted && ditto -c -k --sequesterRsrc --keepParent Payload "../${OUTPUT_NAME}.ipa")
+          (cd work/extracted && zip -qry "../${OUTPUT_NAME}.ipa" Payload -x "*.DS_Store" -x "__MACOSX/*" -x "*/._*")
+
+          # Validação estrutural do IPA gerado
+          unzip -l "work/${OUTPUT_NAME}.ipa" | grep -E "Payload/[^/]+\.app/Info\.plist$" >/dev/null
 
       - name: 6. Resumo do build
         run: |
