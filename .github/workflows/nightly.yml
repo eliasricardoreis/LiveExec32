@@ -225,10 +225,10 @@ jobs:
             -miphoneos-version-min=15.0 \
             -fobjc-arc \
             -framework Foundation -framework UIKit \
-            -install_name "@executable_path/Frameworks/AutoJIT.dylib" \
+            -install_name "@rpath/AutoJIT.dylib" \
             work/AutoJIT.m -o work/AutoJIT.dylib
 
-      - name: 5. Injetar Dylib, StikJIT.framework, ajustes de compatibilidade e empacotar IPA
+      - name: 5. Injetar Dylib, StikJIT.framework, ajustes e empacotar IPA compatível
         run: |
           set -euo pipefail
           rm -rf work/extracted work/stikjit_tmp
@@ -247,20 +247,38 @@ jobs:
 
           mkdir -p "$APP_DIR/Frameworks"
 
+          # Remover assinaturas antigas de todo o .app antes de alterar binários
+          codesign --remove-signature --deep "$APP_DIR" 2>/dev/null || true
+          find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
+          find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
+
           if [ -f work/StikJIT.xcframework.zip ] && unzip -tqq work/StikJIT.xcframework.zip; then
             ditto -x -k work/StikJIT.xcframework.zip work/stikjit_tmp
             FRAMEWORK_SRC=$(find work/stikjit_tmp -path "*ios-arm64/StikJIT.framework" | head -n 1)
             if [ -n "$FRAMEWORK_SRC" ]; then
               rm -rf "$APP_DIR/Frameworks/StikJIT.framework"
               ditto "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/StikJIT.framework"
+              codesign --remove-signature --deep "$APP_DIR/Frameworks/StikJIT.framework" 2>/dev/null || true
             fi
           fi
 
           if [ -f work/AutoJIT.dylib ]; then
             rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
             ditto work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
-            "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
+            chmod 0755 "$APP_DIR/Frameworks/AutoJIT.dylib"
+            # Só injeta se o executável principal for Mach-O ARM64 válido
+            if file "$EXEC_PATH" | grep -q "arm64"; then
+              "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@rpath/AutoJIT.dylib" "$EXEC_PATH"
+              chmod 0755 "$EXEC_PATH"
+              otool -L "$EXEC_PATH" | grep -q "AutoJIT.dylib"
+            else
+              echo "AVISO: Executável principal não é arm64; ignorando insert_dylib."
+              rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
+            fi
           fi
+
+          # Garantir @executable_path/Frameworks no rpath para @rpath/AutoJIT.dylib
+          install_name_tool -add_rpath "@executable_path/Frameworks" "$EXEC_PATH" 2>/dev/null || true
 
           # URL schemes úteis para retorno/JIT/integrações
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
@@ -270,7 +288,6 @@ jobs:
             fi
           done
 
-          # Compartilhamento de arquivos local
           if [ "$ENABLE_FILE_SHARING" = "true" ]; then
             /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
             /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
@@ -278,7 +295,6 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
           fi
 
-          # Ajustes de compatibilidade para apps/jogos antigos
           /usr/libexec/PlistBuddy -c "Delete :UIRequiresFullScreen" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :UIRequiresFullScreen bool true" "$PLIST"
           /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
@@ -286,7 +302,6 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoadsInWebContent bool true" "$PLIST" 2>/dev/null || true
 
-          # Áudio/execução em segundo plano (ajuda em apps que pausam/cortam ao alternar para JIT)
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
           for mode in audio fetch processing; do
             if ! /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$PLIST" | grep -q "$mode"; then
@@ -294,7 +309,6 @@ jobs:
             fi
           done
 
-          # Compatibilidade de câmera/microfone/fotos/rede local se o app solicitar
           for key_msg in \
             "NSCameraUsageDescription:Acesso a camera para recursos do aplicativo." \
             "NSMicrophoneUsageDescription:Acesso ao microfone para audio e comunicacao." \
@@ -311,18 +325,49 @@ jobs:
             /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $CUSTOM_BUNDLE_ID" "$PLIST"
           fi
 
-          # Limpeza rigorosa de metadados do macOS e assinaturas antigas
-          find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
-          find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
+          # Converter Info.plist para XML válido caso tenha ficado inconsistente
+          plutil -convert xml1 "$PLIST"
+
+          # Limpar metadados do macOS
           rm -rf work/extracted/__MACOSX
           find work/extracted -name "._*" -delete 2>/dev/null || true
           find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
-          # Reempacotar em ZIP padrão de IPA (evita erro no ESign/SideStore)
-          rm -f "work/${OUTPUT_NAME}.ipa"
-          (cd work/extracted && zip -qry "../${OUTPUT_NAME}.ipa" Payload -x "*.DS_Store" -x "__MACOSX/*" -x "*/._*")
+          # Reempacotar via Python preservando permissões POSIX e estrutura Payload/*.app
+          python3 - <<'PY' "work/extracted" "work/${OUTPUT_NAME}.ipa"
+import os, stat, sys, zipfile
 
-          # Validação estrutural do IPA gerado
+root_dir, out_ipa = sys.argv[1], sys.argv[2]
+payload_dir = os.path.join(root_dir, "Payload")
+
+with zipfile.ZipFile(out_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for base, dirs, files in os.walk(root_dir):
+        dirs[:] = [d for d in dirs if d != "__MACOSX"]
+        for name in sorted(files):
+            if name == ".DS_Store" or name.startswith("._"):
+                continue
+            full_path = os.path.join(base, name)
+            rel_path = os.path.relpath(full_path, root_dir).replace(os.sep, "/")
+            if not rel_path.startswith("Payload/"):
+                continue
+            st = os.lstat(full_path)
+            info = zipfile.ZipInfo(rel_path)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(full_path)
+                info.create_system = 3
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(info, target.encode("utf-8"))
+            else:
+                mode = stat.S_IMODE(st.st_mode)
+                if mode == 0:
+                    mode = 0o644
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                with open(full_path, "rb") as f:
+                    zf.writestr(info, f.read())
+PY
+
           unzip -l "work/${OUTPUT_NAME}.ipa" | grep -E "Payload/[^/]+\.app/Info\.plist$" >/dev/null
 
       - name: 6. Resumo do build
