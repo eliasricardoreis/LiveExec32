@@ -69,13 +69,13 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/insert_dylib"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: 2. Resolver e baixar IPA alvo, LiveExec32.ipa e StikJIT
+      - name: 2. Resolver, baixar e limpar symlinks dos IPAs
         run: |
           set -euo pipefail
           mkdir -p work
 
           cat <<'PY' > work/resolve_url.py
-          import html, os, re, sys, urllib.request
+          import html, re, sys, urllib.request
 
           url = sys.argv[1]
           m = re.match(r"^https://github\.com/([^/]+)/([^/]+)/blob/(.+)$", url)
@@ -117,6 +117,31 @@ jobs:
           print(url)
           PY
 
+          cat <<'PY' > work/strip_symlinks.py
+          import posixpath, sys, zipfile
+
+          src, dst = sys.argv[1], sys.argv[2]
+          removed = 0
+
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+              for info in zin.infolist():
+                  name = info.filename
+                  norm = posixpath.normpath(name)
+                  if name.startswith("/") or norm.startswith("..") or "/../" in f"/{name}/":
+                      removed += 1
+                      continue
+
+                  mode = (info.external_attr >> 16) & 0o170000
+                  if mode == 0o120000:
+                      removed += 1
+                      continue
+
+                  data = zin.read(info.filename)
+                  zout.writestr(info, data)
+
+          print(f"{src} -> {dst} (symlinks/caminhos removidos: {removed})")
+          PY
+
           download_zip() {
             local raw_url="$1"
             local out="$2"
@@ -124,7 +149,7 @@ jobs:
             local resolved_url
 
             resolved_url=$(python3 work/resolve_url.py "$raw_url")
-            echo "A transferir $label..."
+            echo "Baixando $label..."
             curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$resolved_url" -o "$out"
 
             if ! unzip -tqq "$out" >/dev/null 2>&1; then
@@ -137,11 +162,14 @@ jobs:
           download_zip "$APP_IPA_URL" "work/target_32bit.ipa" "IPA alvo"
           download_zip "$LIVEEXEC32_IPA_URL" "work/LiveExec32.ipa" "LiveExec32.ipa"
 
+          python3 work/strip_symlinks.py work/target_32bit.ipa work/target_32bit_clean.ipa
+          python3 work/strip_symlinks.py work/LiveExec32.ipa work/LiveExec32_clean.ipa
+
           if [ -n "$STIKJIT_URL" ]; then
             if curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
               echo "StikJIT.xcframework.zip validado."
             else
-              echo "AVISO: StikJIT invalido; a ignorar."
+              echo "AVISO: StikJIT invalido; ignorando."
               rm -f work/StikJIT.xcframework.zip
             fi
           fi
@@ -150,10 +178,10 @@ jobs:
         run: |
           set -euo pipefail
           cd LiveExec32
-          bash -x Scripts/inject-standalone.sh \
+          bash Scripts/inject-standalone.sh \
             --output "../work/raw_standalone.ipa" \
-            "../work/target_32bit.ipa" \
-            "../work/LiveExec32.ipa"
+            "../work/target_32bit_clean.ipa" \
+            "../work/LiveExec32_clean.ipa"
 
       - name: 4. Compilar AutoJIT.dylib (StikDebug URL Trigger + universal.js)
         run: |
