@@ -39,7 +39,6 @@ jobs:
     env:
       LIVEEXEC32_REPO_URL: ${{ inputs.liveexec32_repo_url }}
       APP_IPA_URL: ${{ inputs.app_ipa_url }}
-      # Travados por enquanto (não podem ser alterados via inputs)
       LIVEEXEC32_IPA_URL: 'https://github.com/LiveContainer/LiveExec32/releases/download/nightly/com.kdt.liveexec32_0.0.1.ipa'
       STIKJIT_URL: 'https://github.com/StikDebug/StikJIT/releases/download/2.0.1/StikJIT.xcframework.zip'
       AUTO_JIT: ${{ inputs.auto_jit_url_scheme }}
@@ -54,7 +53,7 @@ jobs:
           export GIT_TERMINAL_PROMPT=0
 
           if ! git ls-remote "$LIVEEXEC32_REPO_URL" >/dev/null 2>&1; then
-            echo "Falha ao acessar $LIVEEXEC32_REPO_URL. Verifique se a URL está correta e é pública (ou use token/fork)."
+            echo "Falha ao acessar $LIVEEXEC32_REPO_URL. Verifique se a URL está correta e é pública."
             exit 1
           fi
 
@@ -81,19 +80,16 @@ jobs:
           resolve_direct_url() {
             local url="$1"
 
-            # GitHub /blob/ -> /raw/
             if [[ "$url" =~ ^https://github\.com/([^/]+)/([^/]+)/blob/(.+)$ ]]; then
               echo "https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/raw/${BASH_REMATCH[3]}"
               return 0
             fi
 
-            # Google Drive /file/d/<ID>/... -> uc?export=download&id=<ID>
             if [[ "$url" =~ drive\.google\.com/file/d/([^/]+) ]]; then
               echo "https://drive.google.com/uc?export=download&id=${BASH_REMATCH[1]}"
               return 0
             fi
 
-            # Dropbox dl=0 -> dl=1
             if [[ "$url" =~ dropbox\.com ]]; then
               if [[ "$url" == *"dl=0"* ]]; then
                 echo "${url/dl=0/dl=1}"
@@ -109,14 +105,13 @@ jobs:
               return 0
             fi
 
-            # MediaFire página -> tenta extrair link direto download*.mediafire.com
             if [[ "$url" =~ mediafire\.com/(file|\?|$) ]]; then
               local page_html
               page_html=$(curl -fsSL --retry 2 -A "Mozilla/5.0" "$url" || true)
               local direct_link
-              direct_link=$(python3 - <<'PY' "$page_html"
-import re, sys, html
-page = sys.argv[1]
+              direct_link=$(PAGE_HTML="$page_html" python3 - <<'PY'
+import os, re, html
+page = os.environ.get("PAGE_HTML", "")
 patterns = [
     r'href="(https?://download[^"\']*mediafire\.com/[^"]+)"',
     r'id="downloadButton"[^>]*href="([^"]+)"',
@@ -145,14 +140,13 @@ PY
             local resolved_url
 
             resolved_url=$(resolve_direct_url "$raw_url")
-            echo "Baixando $label de: $resolved_url"
+            echo "A transferir $label de: $resolved_url"
 
             curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$resolved_url" -o "$out"
 
             if ! unzip -tqq "$out" >/dev/null 2>&1; then
               echo "ERRO: $label ($out) não é um ZIP/IPA válido."
               echo "Tamanho: $(wc -c < "$out") bytes"
-              echo "Primeiras linhas (possível HTML/bloqueio de página):"
               head -n 20 "$out" || true
               exit 1
             fi
@@ -165,7 +159,7 @@ PY
             if curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
               echo "StikJIT.xcframework.zip validado."
             else
-              echo "AVISO: STIKJIT_URL não retornou um ZIP válido; ignorando."
+              echo "AVISO: STIKJIT_URL não retornou um ZIP válido; a ignorar."
               rm -f work/StikJIT.xcframework.zip
             fi
           fi
@@ -180,9 +174,13 @@ PY
             "../work/LiveExec32.ipa"
 
       - name: 4. Compilar AutoJIT.dylib (StikDebug URL Trigger + universal.js)
-        if: ${{ inputs.auto_jit_url_scheme }}
         run: |
           set -euo pipefail
+          if [ "$AUTO_JIT" != "true" ]; then
+            echo "AUTO_JIT desativado; a ignorar compilação."
+            exit 0
+          fi
+
           cat << 'EOF' > work/AutoJIT.m
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
@@ -233,7 +231,6 @@ PY
 
           mkdir -p "$APP_DIR/Frameworks"
 
-          # Embutir StikJIT.framework (ios-arm64) se for um zip válido
           if [ -f work/StikJIT.xcframework.zip ] && unzip -tqq work/StikJIT.xcframework.zip; then
             ditto -x -k work/StikJIT.xcframework.zip work/stikjit_tmp
             FRAMEWORK_SRC=$(find work/stikjit_tmp -path "*ios-arm64/StikJIT.framework" | head -n 1)
@@ -244,7 +241,6 @@ PY
             fi
           fi
 
-          # Injetar AutoJIT.dylib no executável ARM64 principal
           if [ -f work/AutoJIT.dylib ]; then
             rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
             ditto work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
@@ -252,13 +248,11 @@ PY
             echo "AutoJIT.dylib injetada em $EXEC_NAME."
           fi
 
-          # Liberar esquema stikdebug no Info.plist sem duplicar
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
           if ! /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$PLIST" | grep -q "stikdebug"; then
             /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes: string stikdebug" "$PLIST"
           fi
 
-          # Liberar pasta Documents no app Arquivos do iPhone
           if [ "$ENABLE_FILE_SHARING" = "true" ]; then
             /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
             /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
@@ -266,24 +260,20 @@ PY
             /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
           fi
 
-          # Forçar tela cheia e permitir rede HTTP antiga (ATS) para jogos clássicos
           /usr/libexec/PlistBuddy -c "Delete :UIRequiresFullScreen" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :UIRequiresFullScreen bool true" "$PLIST"
           /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
 
-          # Bundle ID customizado (se preenchido)
           if [ -n "$CUSTOM_BUNDLE_ID" ]; then
             /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $CUSTOM_BUNDLE_ID" "$PLIST"
           fi
 
-          # Limpar assinaturas antigas e arquivos ocultos do macOS
           find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
           find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
           find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
-          # Reempacotar IPA limpo preservando symlinks
           rm -f "work/${OUTPUT_NAME}.ipa"
           (cd work/extracted && ditto -c -k --sequesterRsrc --keepParent Payload "../${OUTPUT_NAME}.ipa")
 
