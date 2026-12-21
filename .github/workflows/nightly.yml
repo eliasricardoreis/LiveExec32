@@ -4,32 +4,32 @@ on:
   workflow_dispatch:
     inputs:
       liveexec32_repo_url:
-        description: 'URL do repositório Git do LiveExec32 (ex.: seu fork)'
+        description: "URL do repositorio Git do LiveExec32 (ex.: seu fork)"
         required: true
         type: string
       app_ipa_url:
-        description: 'Link do IPA 32-bit (link direto ou página tipo MediaFire/Drive/GitHub)'
+        description: "Link do IPA 32-bit (link direto ou pagina tipo MediaFire/Drive/GitHub)"
         required: true
         type: string
       auto_jit_url_scheme:
-        description: 'Injetar dylib que abre o StikDebug automaticamente ao iniciar?'
+        description: "Injetar dylib que abre o StikDebug automaticamente ao iniciar?"
         required: false
         default: true
         type: boolean
       enable_file_sharing:
-        description: 'Liberar pasta Documents no app Arquivos (iTunes File Sharing)?'
+        description: "Liberar pasta Documents no app Arquivos (iTunes File Sharing)?"
         required: false
         default: true
         type: boolean
       custom_bundle_id:
-        description: 'Opcional: Novo Bundle ID (deixe vazio para manter o original)'
+        description: "Opcional: Novo Bundle ID (deixe vazio para manter o original)"
         required: false
-        default: ''
+        default: ""
         type: string
       output_name:
-        description: 'Nome do arquivo IPA final (sem .ipa)'
+        description: "Nome do arquivo IPA final (sem .ipa)"
         required: false
-        default: 'App32_Standalone_Pro'
+        default: "App32_Standalone_Pro"
         type: string
 
 jobs:
@@ -103,7 +103,7 @@ jobs:
                   req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
                   page = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
                   for pat in [
-                      r'https?://download[a-zA-Z0-9_-]*\.mediafire\.com/[^"\'\s<>]+',
+                      r"https?://download[a-zA-Z0-9_-]*\.mediafire\.com/[^\"'\s<>]+",
                       r'id="downloadButton"[^>]*href="([^"]+)"',
                   ]:
                       found = re.search(pat, page, re.I)
@@ -149,7 +149,7 @@ jobs:
             local resolved_url
 
             resolved_url=$(python3 work/resolve_url.py "$raw_url")
-            echo "Baixando $label..."
+            echo "A transferir $label..."
             curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$resolved_url" -o "$out"
 
             if ! unzip -tqq "$out" >/dev/null 2>&1; then
@@ -169,7 +169,7 @@ jobs:
             if curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
               echo "StikJIT.xcframework.zip validado."
             else
-              echo "AVISO: StikJIT invalido; ignorando."
+              echo "AVISO: StikJIT invalido; a ignorar."
               rm -f work/StikJIT.xcframework.zip
             fi
           fi
@@ -183,7 +183,7 @@ jobs:
             "../work/target_32bit_clean.ipa" \
             "../work/LiveExec32_clean.ipa"
 
-      - name: 4. Compilar AutoJIT.dylib (StikDebug URL Trigger + universal.js)
+      - name: 4. Compilar AutoJIT.dylib
         run: |
           set -euo pipefail
           if [ "$AUTO_JIT" != "true" ]; then
@@ -228,7 +228,7 @@ jobs:
             -install_name "@rpath/AutoJIT.dylib" \
             work/AutoJIT.m -o work/AutoJIT.dylib
 
-      - name: 5. Injetar Dylib, StikJIT.framework, ajustes e empacotar IPA compatível
+      - name: 5. Injetar Dylib, StikJIT.framework e empacotar IPA
         run: |
           set -euo pipefail
           rm -rf work/extracted work/stikjit_tmp
@@ -247,7 +247,6 @@ jobs:
 
           mkdir -p "$APP_DIR/Frameworks"
 
-          # Remover assinaturas antigas de todo o .app antes de alterar binários
           codesign --remove-signature --deep "$APP_DIR" 2>/dev/null || true
           find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
           find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
@@ -266,21 +265,18 @@ jobs:
             rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
             ditto work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
             chmod 0755 "$APP_DIR/Frameworks/AutoJIT.dylib"
-            # Só injeta se o executável principal for Mach-O ARM64 válido
             if file "$EXEC_PATH" | grep -q "arm64"; then
               "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@rpath/AutoJIT.dylib" "$EXEC_PATH"
               chmod 0755 "$EXEC_PATH"
               otool -L "$EXEC_PATH" | grep -q "AutoJIT.dylib"
             else
-              echo "AVISO: Executável principal não é arm64; ignorando insert_dylib."
+              echo "AVISO: Executavel principal nao e arm64; a ignorar insert_dylib."
               rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
             fi
           fi
 
-          # Garantir @executable_path/Frameworks no rpath para @rpath/AutoJIT.dylib
           install_name_tool -add_rpath "@executable_path/Frameworks" "$EXEC_PATH" 2>/dev/null || true
 
-          # URL schemes úteis para retorno/JIT/integrações
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
           for scheme in stikdebug livecontainer altstore sidestore; do
             if ! /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$PLIST" | grep -q "$scheme"; then
@@ -325,48 +321,44 @@ jobs:
             /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $CUSTOM_BUNDLE_ID" "$PLIST"
           fi
 
-          # Converter Info.plist para XML válido caso tenha ficado inconsistente
           plutil -convert xml1 "$PLIST"
 
-          # Limpar metadados do macOS
           rm -rf work/extracted/__MACOSX
           find work/extracted -name "._*" -delete 2>/dev/null || true
           find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
-          # Reempacotar via Python preservando permissões POSIX e estrutura Payload/*.app
           python3 - <<'PY' "work/extracted" "work/${OUTPUT_NAME}.ipa"
-import os, stat, sys, zipfile
+          import os, stat, sys, zipfile
 
-root_dir, out_ipa = sys.argv[1], sys.argv[2]
-payload_dir = os.path.join(root_dir, "Payload")
+          root_dir, out_ipa = sys.argv[1], sys.argv[2]
 
-with zipfile.ZipFile(out_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for base, dirs, files in os.walk(root_dir):
-        dirs[:] = [d for d in dirs if d != "__MACOSX"]
-        for name in sorted(files):
-            if name == ".DS_Store" or name.startswith("._"):
-                continue
-            full_path = os.path.join(base, name)
-            rel_path = os.path.relpath(full_path, root_dir).replace(os.sep, "/")
-            if not rel_path.startswith("Payload/"):
-                continue
-            st = os.lstat(full_path)
-            info = zipfile.ZipInfo(rel_path)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            if stat.S_ISLNK(st.st_mode):
-                target = os.readlink(full_path)
-                info.create_system = 3
-                info.external_attr = (stat.S_IFLNK | 0o777) << 16
-                zf.writestr(info, target.encode("utf-8"))
-            else:
-                mode = stat.S_IMODE(st.st_mode)
-                if mode == 0:
-                    mode = 0o644
-                info.create_system = 3
-                info.external_attr = (stat.S_IFREG | mode) << 16
-                with open(full_path, "rb") as f:
-                    zf.writestr(info, f.read())
-PY
+          with zipfile.ZipFile(out_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for base, dirs, files in os.walk(root_dir):
+                  dirs[:] = [d for d in dirs if d != "__MACOSX"]
+                  for name in sorted(files):
+                      if name == ".DS_Store" or name.startswith("._"):
+                          continue
+                      full_path = os.path.join(base, name)
+                      rel_path = os.path.relpath(full_path, root_dir).replace(os.sep, "/")
+                      if not rel_path.startswith("Payload/"):
+                          continue
+                      st = os.lstat(full_path)
+                      info = zipfile.ZipInfo(rel_path)
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                      if stat.S_ISLNK(st.st_mode):
+                          target = os.readlink(full_path)
+                          info.create_system = 3
+                          info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                          zf.writestr(info, target.encode("utf-8"))
+                      else:
+                          mode = stat.S_IMODE(st.st_mode)
+                          if mode == 0:
+                              mode = 0o644
+                          info.create_system = 3
+                          info.external_attr = (stat.S_IFREG | mode) << 16
+                          with open(full_path, "rb") as f:
+                              zf.writestr(info, f.read())
+          PY
 
           unzip -l "work/${OUTPUT_NAME}.ipa" | grep -E "Payload/[^/]+\.app/Info\.plist$" >/dev/null
 
@@ -381,9 +373,9 @@ PY
 
           {
             echo "### Resumo do IPA Gerado"
-            echo "- **Arquivo:** ${OUTPUT_NAME}.ipa ($FINAL_SIZE)"
-            echo "- **Bundle ID:** $FINAL_BID"
-            echo "- **Executável:** $FINAL_EXEC"
+            echo "- **Arquivo:** ${OUTPUT_NAME}.ipa (${FINAL_SIZE})"
+            echo "- **Bundle ID:** ${FINAL_BID}"
+            echo "- **Executavel:** ${FINAL_EXEC}"
             echo "- **AutoJIT Dylib:** ${AUTO_JIT}"
           } >> "$GITHUB_STEP_SUMMARY"
 
