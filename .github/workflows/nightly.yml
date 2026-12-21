@@ -3,18 +3,13 @@ name: Empacotar IPA 32-bit Standalone Pro (LiveExec32 + AutoJIT)
 on:
   workflow_dispatch:
     inputs:
+      liveexec32_repo_url:
+        description: 'URL do repositório Git do LiveExec32 (ex.: seu fork)'
+        required: true
+        type: string
       app_ipa_url:
-        description: 'Link direto para o seu IPA 32-bit descriptografado'
+        description: 'Link do IPA 32-bit (link direto ou página tipo MediaFire/Drive/GitHub)'
         required: true
-        type: string
-      liveexec32_ipa_url:
-        description: 'Link direto para o LiveExec32.ipa'
-        required: true
-        type: string
-      stikjit_url:
-        description: 'Link direto para o StikJIT.xcframework.zip'
-        required: false
-        default: 'https://github.com'
         type: string
       auto_jit_url_scheme:
         description: 'Injetar dylib que abre o StikDebug automaticamente ao iniciar?'
@@ -41,39 +36,153 @@ jobs:
   build-ipa:
     runs-on: macos-latest
 
+    env:
+      LIVEEXEC32_REPO_URL: ${{ inputs.liveexec32_repo_url }}
+      APP_IPA_URL: ${{ inputs.app_ipa_url }}
+      # Travados por enquanto (não podem ser alterados via inputs)
+      LIVEEXEC32_IPA_URL: 'https://github.com/LiveContainer/LiveExec32/releases/download/nightly/com.kdt.liveexec32_0.0.1.ipa'
+      STIKJIT_URL: 'https://github.com/StikDebug/StikJIT/releases/download/2.0.1/StikJIT.xcframework.zip'
+      AUTO_JIT: ${{ inputs.auto_jit_url_scheme }}
+      ENABLE_FILE_SHARING: ${{ inputs.enable_file_sharing }}
+      CUSTOM_BUNDLE_ID: ${{ inputs.custom_bundle_id }}
+      OUTPUT_NAME: ${{ inputs.output_name }}
+
     steps:
       - name: 1. Clonar LiveExec32 e preparar insert_dylib
         run: |
-          git clone --depth 1 --branch dev https://github.com
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+
+          if ! git ls-remote "$LIVEEXEC32_REPO_URL" >/dev/null 2>&1; then
+            echo "Falha ao acessar $LIVEEXEC32_REPO_URL. Verifique se a URL está correta e é pública (ou use token/fork)."
+            exit 1
+          fi
+
+          if ! git clone --depth 1 --branch dev "$LIVEEXEC32_REPO_URL" LiveExec32; then
+            echo "Branch 'dev' não encontrada; tentando branch padrão..."
+            git clone --depth 1 "$LIVEEXEC32_REPO_URL" LiveExec32
+          fi
+
           cd LiveExec32
           git submodule update --init --recursive --depth 1
           cd ..
 
-          git clone --depth 1 https://github.com
-          clang -O3 insert_dylib/insert_dylib/main.c -o /usr/local/bin/insert_dylib
-          chmod +x /usr/local/bin/insert_dylib
+          git clone --depth 1 https://github.com/tyilo/insert_dylib.git
+          mkdir -p "$RUNNER_TEMP/bin"
+          clang -O3 insert_dylib/insert_dylib/main.c -o "$RUNNER_TEMP/bin/insert_dylib"
+          chmod +x "$RUNNER_TEMP/bin/insert_dylib"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: 2. Baixar IPA alvo, LiveExec32.ipa e StikJIT
+      - name: 2. Resolver e baixar IPA alvo, LiveExec32.ipa e StikJIT
         run: |
+          set -euo pipefail
           mkdir -p work
-          curl -fL "${{ github.event.inputs.app_ipa_url }}" -o work/target_32bit.ipa
-          curl -fL "${{ github.event.inputs.liveexec32_ipa_url }}" -o work/LiveExec32.ipa
 
-          if [ -n "${{ github.event.inputs.stikjit_url }}" ]; then
-            curl -fL "${{ github.event.inputs.stikjit_url }}" -o work/StikJIT.xcframework.zip
+          resolve_direct_url() {
+            local url="$1"
+
+            # GitHub /blob/ -> /raw/
+            if [[ "$url" =~ ^https://github\.com/([^/]+)/([^/]+)/blob/(.+)$ ]]; then
+              echo "https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/raw/${BASH_REMATCH[3]}"
+              return 0
+            fi
+
+            # Google Drive /file/d/<ID>/... -> uc?export=download&id=<ID>
+            if [[ "$url" =~ drive\.google\.com/file/d/([^/]+) ]]; then
+              echo "https://drive.google.com/uc?export=download&id=${BASH_REMATCH[1]}"
+              return 0
+            fi
+
+            # Dropbox dl=0 -> dl=1
+            if [[ "$url" =~ dropbox\.com ]]; then
+              if [[ "$url" == *"dl=0"* ]]; then
+                echo "${url/dl=0/dl=1}"
+              elif [[ "$url" != *"dl=1"* ]]; then
+                if [[ "$url" == *"?"* ]]; then
+                  echo "${url}&dl=1"
+                else
+                  echo "${url}?dl=1"
+                fi
+              else
+                echo "$url"
+              fi
+              return 0
+            fi
+
+            # MediaFire página -> tenta extrair link direto download*.mediafire.com
+            if [[ "$url" =~ mediafire\.com/(file|\?|$) ]]; then
+              local page_html
+              page_html=$(curl -fsSL --retry 2 -A "Mozilla/5.0" "$url" || true)
+              local direct_link
+              direct_link=$(python3 - <<'PY' "$page_html"
+import re, sys, html
+page = sys.argv[1]
+patterns = [
+    r'href="(https?://download[^"\']*mediafire\.com/[^"]+)"',
+    r'id="downloadButton"[^>]*href="([^"]+)"',
+    r'href="([^"]+\.ipa[^"]*)"'
+]
+for pat in patterns:
+    m = re.search(pat, page, re.I)
+    if m:
+        print(html.unescape(m.group(1)))
+        break
+PY
+)
+              if [ -n "$direct_link" ]; then
+                echo "$direct_link"
+                return 0
+              fi
+            fi
+
+            echo "$url"
+          }
+
+          download_zip() {
+            local raw_url="$1"
+            local out="$2"
+            local label="$3"
+            local resolved_url
+
+            resolved_url=$(resolve_direct_url "$raw_url")
+            echo "Baixando $label de: $resolved_url"
+
+            curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$resolved_url" -o "$out"
+
+            if ! unzip -tqq "$out" >/dev/null 2>&1; then
+              echo "ERRO: $label ($out) não é um ZIP/IPA válido."
+              echo "Tamanho: $(wc -c < "$out") bytes"
+              echo "Primeiras linhas (possível HTML/bloqueio de página):"
+              head -n 20 "$out" || true
+              exit 1
+            fi
+          }
+
+          download_zip "$APP_IPA_URL" "work/target_32bit.ipa" "IPA alvo"
+          download_zip "$LIVEEXEC32_IPA_URL" "work/LiveExec32.ipa" "LiveExec32.ipa"
+
+          if [ -n "$STIKJIT_URL" ]; then
+            if curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
+              echo "StikJIT.xcframework.zip validado."
+            else
+              echo "AVISO: STIKJIT_URL não retornou um ZIP válido; ignorando."
+              rm -f work/StikJIT.xcframework.zip
+            fi
           fi
 
       - name: 3. Empacotar Runtime Standalone do LiveExec32
         run: |
+          set -euo pipefail
           cd LiveExec32
-          bash Scripts/inject-standalone.sh \
+          bash -x Scripts/inject-standalone.sh \
             --output "../work/raw_standalone.ipa" \
             "../work/target_32bit.ipa" \
             "../work/LiveExec32.ipa"
 
       - name: 4. Compilar AutoJIT.dylib (StikDebug URL Trigger + universal.js)
-        if: ${{ github.event.inputs.auto_jit_url_scheme }}
+        if: ${{ inputs.auto_jit_url_scheme }}
         run: |
+          set -euo pipefail
           cat << 'EOF' > work/AutoJIT.m
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
@@ -113,8 +222,10 @@ jobs:
 
       - name: 5. Injetar Dylib, StikJIT.framework e melhorias no Info.plist
         run: |
+          set -euo pipefail
+          rm -rf work/extracted work/stikjit_tmp
           mkdir -p work/extracted work/stikjit_tmp
-          unzip -q work/raw_standalone.ipa -d work/extracted
+          ditto -x -k work/raw_standalone.ipa work/extracted
           APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
           PLIST="$APP_DIR/Info.plist"
           EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
@@ -122,29 +233,33 @@ jobs:
 
           mkdir -p "$APP_DIR/Frameworks"
 
-          # Embutir StikJIT.framework (ios-arm64)
-          if [ -f work/StikJIT.xcframework.zip ]; then
-            unzip -q work/StikJIT.xcframework.zip -d work/stikjit_tmp
+          # Embutir StikJIT.framework (ios-arm64) se for um zip válido
+          if [ -f work/StikJIT.xcframework.zip ] && unzip -tqq work/StikJIT.xcframework.zip; then
+            ditto -x -k work/StikJIT.xcframework.zip work/stikjit_tmp
             FRAMEWORK_SRC=$(find work/stikjit_tmp -path "*ios-arm64/StikJIT.framework" | head -n 1)
             if [ -n "$FRAMEWORK_SRC" ]; then
-              cp -R "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/"
+              rm -rf "$APP_DIR/Frameworks/StikJIT.framework"
+              ditto "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/StikJIT.framework"
               echo "StikJIT.framework embutido."
             fi
           fi
 
           # Injetar AutoJIT.dylib no executável ARM64 principal
           if [ -f work/AutoJIT.dylib ]; then
-            cp work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
-            insert_dylib --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
+            rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
+            ditto work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
+            "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
             echo "AutoJIT.dylib injetada em $EXEC_NAME."
           fi
 
-          # Liberar esquema stikdebug no Info.plist
+          # Liberar esquema stikdebug no Info.plist sem duplicar
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes:0 string stikdebug" "$PLIST"
+          if ! /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$PLIST" | grep -q "stikdebug"; then
+            /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes: string stikdebug" "$PLIST"
+          fi
 
           # Liberar pasta Documents no app Arquivos do iPhone
-          if [ "${{ github.event.inputs.enable_file_sharing }}" = "true" ]; then
+          if [ "$ENABLE_FILE_SHARING" = "true" ]; then
             /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
             /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
             /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
@@ -159,8 +274,8 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
 
           # Bundle ID customizado (se preenchido)
-          if [ -n "${{ github.event.inputs.custom_bundle_id }}" ]; then
-            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${{ github.event.inputs.custom_bundle_id }}" "$PLIST"
+          if [ -n "$CUSTOM_BUNDLE_ID" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $CUSTOM_BUNDLE_ID" "$PLIST"
           fi
 
           # Limpar assinaturas antigas e arquivos ocultos do macOS
@@ -168,27 +283,28 @@ jobs:
           find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
           find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
-          # Reempacotar IPA limpo
-          cd work/extracted
-          zip -qry "../${{ github.event.inputs.output_name }}.ipa" Payload
+          # Reempacotar IPA limpo preservando symlinks
+          rm -f "work/${OUTPUT_NAME}.ipa"
+          (cd work/extracted && ditto -c -k --sequesterRsrc --keepParent Payload "../${OUTPUT_NAME}.ipa")
 
-      - name: 6. Resumo do build e upload do Artifact
+      - name: 6. Resumo do build
         run: |
+          set -euo pipefail
           APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
           PLIST="$APP_DIR/Info.plist"
           FINAL_BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")
           FINAL_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
-          FINAL_SIZE=$(du -h "work/${{ github.event.inputs.output_name }}.ipa" | cut -f1)
+          FINAL_SIZE=$(du -h "work/${OUTPUT_NAME}.ipa" | cut -f1)
 
-          echo "### Resumo do IPA Gerado" >> $GITHUB_STEP_SUMMARY
-          echo "- **Arquivo:** \`${{ github.event.inputs.output_name }}.ipa\` ($FINAL_SIZE)" >> $GITHUB_STEP_SUMMARY
-          echo "- **Bundle ID:** \`$FINAL_BID\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Executável:** \`$FINAL_EXEC\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **AutoJIT Dylib:** \`${{ github.event.inputs.auto_jit_url_scheme }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "### Resumo do IPA Gerado" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Arquivo:** \`${OUTPUT_NAME}.ipa\` ($FINAL_SIZE)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Bundle ID:** \`$FINAL_BID\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Executável:** \`$FINAL_EXEC\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **AutoJIT Dylib:** \`${AUTO_JIT}\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publicar IPA Final
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.event.inputs.output_name }}
-          path: work/${{ github.event.inputs.output_name }}.ipa
+          name: ${{ inputs.output_name }}
+          path: work/${{ inputs.output_name }}.ipa
           retention-days: 7
