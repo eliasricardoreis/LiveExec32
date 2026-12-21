@@ -39,8 +39,8 @@ jobs:
     env:
       LIVEEXEC32_REPO_URL: ${{ inputs.liveexec32_repo_url }}
       APP_IPA_URL: ${{ inputs.app_ipa_url }}
-      LIVEEXEC32_IPA_URL: 'https://github.com/LiveContainer/LiveExec32/releases/download/nightly/com.kdt.liveexec32_0.0.1.ipa'
-      STIKJIT_URL: 'https://github.com/StikDebug/StikJIT/releases/download/2.0.1/StikJIT.xcframework.zip'
+      LIVEEXEC32_IPA_URL: https://github.com/LiveContainer/LiveExec32/releases/download/nightly/com.kdt.liveexec32_0.0.1.ipa
+      STIKJIT_URL: https://github.com/StikDebug/StikJIT/releases/download/2.0.1/StikJIT.xcframework.zip
       AUTO_JIT: ${{ inputs.auto_jit_url_scheme }}
       ENABLE_FILE_SHARING: ${{ inputs.enable_file_sharing }}
       CUSTOM_BUNDLE_ID: ${{ inputs.custom_bundle_id }}
@@ -53,18 +53,15 @@ jobs:
           export GIT_TERMINAL_PROMPT=0
 
           if ! git ls-remote "$LIVEEXEC32_REPO_URL" >/dev/null 2>&1; then
-            echo "Falha ao acessar $LIVEEXEC32_REPO_URL. Verifique se a URL está correta e é pública."
+            echo "Falha ao acessar $LIVEEXEC32_REPO_URL."
             exit 1
           fi
 
           if ! git clone --depth 1 --branch dev "$LIVEEXEC32_REPO_URL" LiveExec32; then
-            echo "Branch 'dev' não encontrada; tentando branch padrão..."
             git clone --depth 1 "$LIVEEXEC32_REPO_URL" LiveExec32
           fi
 
-          cd LiveExec32
-          git submodule update --init --recursive --depth 1
-          cd ..
+          git -C LiveExec32 submodule update --init --recursive --depth 1
 
           git clone --depth 1 https://github.com/tyilo/insert_dylib.git
           mkdir -p "$RUNNER_TEMP/bin"
@@ -77,61 +74,48 @@ jobs:
           set -euo pipefail
           mkdir -p work
 
-          resolve_direct_url() {
-            local url="$1"
+          cat <<'PY' > work/resolve_url.py
+          import html, os, re, sys, urllib.request
 
-            if [[ "$url" =~ ^https://github\.com/([^/]+)/([^/]+)/blob/(.+)$ ]]; then
-              echo "https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/raw/${BASH_REMATCH[3]}"
-              return 0
-            fi
+          url = sys.argv[1]
+          m = re.match(r"^https://github\.com/([^/]+)/([^/]+)/blob/(.+)$", url)
+          if m:
+              print(f"https://github.com/{m.group(1)}/{m.group(2)}/raw/{m.group(3)}")
+              sys.exit(0)
 
-            if [[ "$url" =~ drive\.google\.com/file/d/([^/]+) ]]; then
-              echo "https://drive.google.com/uc?export=download&id=${BASH_REMATCH[1]}"
-              return 0
-            fi
+          m = re.search(r"drive\.google\.com/file/d/([^/]+)", url)
+          if m:
+              print(f"https://drive.google.com/uc?export=download&id={m.group(1)}")
+              sys.exit(0)
 
-            if [[ "$url" =~ dropbox\.com ]]; then
-              if [[ "$url" == *"dl=0"* ]]; then
-                echo "${url/dl=0/dl=1}"
-              elif [[ "$url" != *"dl=1"* ]]; then
-                if [[ "$url" == *"?"* ]]; then
-                  echo "${url}&dl=1"
-                else
-                  echo "${url}?dl=1"
-                fi
-              else
-                echo "$url"
-              fi
-              return 0
-            fi
+          if "dropbox.com" in url:
+              if "dl=0" in url:
+                  print(url.replace("dl=0", "dl=1"))
+              elif "dl=1" not in url:
+                  sep = "&" if "?" in url else "?"
+                  print(f"{url}{sep}dl=1")
+              else:
+                  print(url)
+              sys.exit(0)
 
-            if [[ "$url" =~ mediafire\.com/(file|\?|$) ]]; then
-              local page_html
-              page_html=$(curl -fsSL --retry 2 -A "Mozilla/5.0" "$url" || true)
-              local direct_link
-              direct_link=$(PAGE_HTML="$page_html" python3 - <<'PY'
-import os, re, html
-page = os.environ.get("PAGE_HTML", "")
-patterns = [
-    r'href="(https?://download[^"\']*mediafire\.com/[^"]+)"',
-    r'id="downloadButton"[^>]*href="([^"]+)"',
-    r'href="([^"]+\.ipa[^"]*)"'
-]
-for pat in patterns:
-    m = re.search(pat, page, re.I)
-    if m:
-        print(html.unescape(m.group(1)))
-        break
-PY
-)
-              if [ -n "$direct_link" ]; then
-                echo "$direct_link"
-                return 0
-              fi
-            fi
+          if "mediafire.com" in url:
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                  page = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
+                  for pat in [
+                      r'https?://download[a-zA-Z0-9_-]*\.mediafire\.com/[^"\'\s<>]+',
+                      r'id="downloadButton"[^>]*href="([^"]+)"',
+                  ]:
+                      found = re.search(pat, page, re.I)
+                      if found:
+                          target = found.group(1) if found.lastindex else found.group(0)
+                          print(html.unescape(target))
+                          sys.exit(0)
+              except Exception:
+                  pass
 
-            echo "$url"
-          }
+          print(url)
+          PY
 
           download_zip() {
             local raw_url="$1"
@@ -139,15 +123,13 @@ PY
             local label="$3"
             local resolved_url
 
-            resolved_url=$(resolve_direct_url "$raw_url")
-            echo "A transferir $label de: $resolved_url"
-
+            resolved_url=$(python3 work/resolve_url.py "$raw_url")
+            echo "A transferir $label..."
             curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$resolved_url" -o "$out"
 
             if ! unzip -tqq "$out" >/dev/null 2>&1; then
-              echo "ERRO: $label ($out) não é um ZIP/IPA válido."
-              echo "Tamanho: $(wc -c < "$out") bytes"
-              head -n 20 "$out" || true
+              echo "ERRO: $label nao e um ZIP/IPA valido."
+              head -n 15 "$out" || true
               exit 1
             fi
           }
@@ -159,7 +141,7 @@ PY
             if curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
               echo "StikJIT.xcframework.zip validado."
             else
-              echo "AVISO: STIKJIT_URL não retornou um ZIP válido; a ignorar."
+              echo "AVISO: StikJIT invalido; a ignorar."
               rm -f work/StikJIT.xcframework.zip
             fi
           fi
@@ -177,11 +159,11 @@ PY
         run: |
           set -euo pipefail
           if [ "$AUTO_JIT" != "true" ]; then
-            echo "AUTO_JIT desativado; a ignorar compilação."
+            echo "AUTO_JIT desativado."
             exit 0
           fi
 
-          cat << 'EOF' > work/AutoJIT.m
+          cat <<'EOF' > work/AutoJIT.m
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #include <unistd.h>
@@ -237,7 +219,6 @@ PY
             if [ -n "$FRAMEWORK_SRC" ]; then
               rm -rf "$APP_DIR/Frameworks/StikJIT.framework"
               ditto "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/StikJIT.framework"
-              echo "StikJIT.framework embutido."
             fi
           fi
 
@@ -245,7 +226,6 @@ PY
             rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
             ditto work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
             "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
-            echo "AutoJIT.dylib injetada em $EXEC_NAME."
           fi
 
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
@@ -286,11 +266,13 @@ PY
           FINAL_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
           FINAL_SIZE=$(du -h "work/${OUTPUT_NAME}.ipa" | cut -f1)
 
-          echo "### Resumo do IPA Gerado" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Arquivo:** \`${OUTPUT_NAME}.ipa\` ($FINAL_SIZE)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Bundle ID:** \`$FINAL_BID\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Executável:** \`$FINAL_EXEC\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **AutoJIT Dylib:** \`${AUTO_JIT}\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Resumo do IPA Gerado"
+            echo "- **Arquivo:** ${OUTPUT_NAME}.ipa ($FINAL_SIZE)"
+            echo "- **Bundle ID:** $FINAL_BID"
+            echo "- **Executável:** $FINAL_EXEC"
+            echo "- **AutoJIT Dylib:** ${AUTO_JIT}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publicar IPA Final
         uses: actions/upload-artifact@v4
