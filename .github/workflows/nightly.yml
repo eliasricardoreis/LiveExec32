@@ -137,7 +137,7 @@ jobs:
             local resolved_url
 
             resolved_url=$(python3 work/resolve_url.py "$raw_url")
-            echo "Baixando $label..."
+            echo "A transferir $label..."
             curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$resolved_url" -o "$out"
 
             if ! unzip -tqq "$out" >/dev/null 2>&1; then
@@ -157,7 +157,7 @@ jobs:
             if curl -fsSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
               echo "StikJIT.xcframework.zip validado."
             else
-              echo "AVISO: StikJIT invalido; ignorando."
+              echo "AVISO: StikJIT invalido; a ignorar."
               rm -f work/StikJIT.xcframework.zip
             fi
           fi
@@ -187,21 +187,15 @@ jobs:
           PLIST="$APP_DIR/Info.plist"
           mkdir -p "$APP_DIR/Frameworks"
 
-          # Limpar assinaturas antigas de pacotes/frameworks para evitar conflito na assinatura
-          find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
-          find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
-
           if [ -f work/StikJIT.xcframework.zip ] && unzip -tqq work/StikJIT.xcframework.zip; then
             ditto -x -k work/StikJIT.xcframework.zip work/stikjit_tmp
             FRAMEWORK_SRC=$(find work/stikjit_tmp -path "*ios-arm64/StikJIT.framework" | head -n 1)
             if [ -n "$FRAMEWORK_SRC" ]; then
               rm -rf "$APP_DIR/Frameworks/StikJIT.framework"
               ditto "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/StikJIT.framework"
-              find "$APP_DIR/Frameworks/StikJIT.framework" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
             fi
           fi
 
-          # Schemes úteis para abrir/retornar entre apps e JIT manual
           /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" "$PLIST" 2>/dev/null || true
           for scheme in stikdebug livecontainer altstore sidestore; do
             if ! /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$PLIST" | grep -q "$scheme"; then
